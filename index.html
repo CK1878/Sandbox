@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#1f1b18" />
+  <title>Zen Sand & Pebble Garden — Calming Sensory Space</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #1f1b18;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #efe5d6;
+      touch-action: none;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+
+    .hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .pill-group {
+      display: flex;
+      gap: 8px;
+      pointer-events: auto;
+    }
+
+    button {
+      background: rgba(34, 29, 25, 0.78);
+      border: 1px solid rgba(235, 210, 175, 0.24);
+      color: #efe4d4;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      letter-spacing: 0.02em;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      cursor: pointer;
+      transition: background 0.2s ease, border-color 0.2s ease, transform 0.1s ease;
+    }
+
+    button:active {
+      transform: scale(0.95);
+    }
+
+    button.active {
+      background: rgba(168, 134, 92, 0.36);
+      border-color: rgba(242, 214, 174, 0.58);
+      color: #ffffff;
+    }
+
+    .hint {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 0.9rem;
+      color: rgba(239, 228, 212, 0.72);
+      letter-spacing: 0.03em;
+      pointer-events: none;
+      text-align: center;
+      transition: opacity 1.2s ease;
+      white-space: nowrap;
+    }
+
+    .hint.hidden {
+      opacity: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill-group">
+      <button id="rakeToggle" class="active" aria-pressed="true">Rake: 3-Tine</button>
+    </div>
+    <div class="pill-group">
+      <button id="soundToggle" class="active" aria-pressed="true">Sound: On</button>
+      <button id="smoothBtn">Smooth Sand</button>
+    </div>
+  </div>
+
+  <div id="hint" class="hint">Drag to rake sand • Drag stones to place them</div>
+  <canvas id="garden"></canvas>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('garden');
+      const ctx = canvas.getContext('2d');
+      const rakeToggle = document.getElementById('rakeToggle');
+      const soundToggle = document.getElementById('soundToggle');
+      const smoothBtn = document.getElementById('smoothBtn');
+      const hintEl = document.getElementById('hint');
+
+      // Persistent offscreen canvas so raked sand grooves stay on the surface
+      const sandLayer = document.createElement('canvas');
+      const sandCtx = sandLayer.getContext('2d');
+
+      let width = 0;
+      let height = 0;
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      let soundEnabled = true;
+      let wideRake = true; // true = 3-tine rake, false = single smooth stylus
+      let hasInteracted = false;
+
+      const stones = [];
+      let draggedStone = null;
+      let dragOffsetX = 0;
+      let dragOffsetY = 0;
+      let lastPointer = null;
+      let lastSoundTime = 0;
+
+      const SAND_THEMES = [
+        {
+          baseTop: '#c9b494',
+          baseMid: '#baa280',
+          baseBottom: '#a68d6b',
+          grooveDark: 'rgba(92, 72, 48, 0.34)',
+          grooveHighlight: 'rgba(247, 234, 210, 0.34)',
+          speck: 'rgba(84, 66, 44, 0.14)'
+        },
+        {
+          baseTop: '#9aa59c',
+          baseMid: '#88948b',
+          baseBottom: '#748077',
+          grooveDark: 'rgba(46, 56, 49, 0.35)',
+          grooveHighlight: 'rgba(218, 228, 220, 0.30)',
+          speck: 'rgba(42, 50, 44, 0.14)'
+        },
+        {
+          baseTop: '#c9a68b',
+          baseMid: '#b89276',
+          baseBottom: '#a17b60',
+          grooveDark: 'rgba(88, 56, 38, 0.34)',
+          grooveHighlight: 'rgba(246, 224, 206, 0.32)',
+          speck: 'rgba(80, 50, 34, 0.14)'
+        }
+      ];
+      let sandThemeIdx = 0;
+
+      // --- Web Audio Engine (Soft Sand Rustle + Stone Tap) ---
+      let audioCtx = null;
+      let noiseBuffer = null;
+
+      function initAudio() {
+        if (!audioCtx) {
+          const AudioContext = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioContext();
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+        if (!noiseBuffer && audioCtx) {
+          const len = audioCtx.sampleRate * 1.5;
+          noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+          const data = noiseBuffer.getChannelData(0);
+          for (let i = 0; i < len; i++) {
+            data[i] = Math.random() * 2 - 1;
+          }
+        }
+      }
+
+      function playSandBrush(speedRatio = 0.5) {
+        if (!soundEnabled) return;
+        initAudio();
+        if (!audioCtx || !noiseBuffer) return;
+
+        const now = audioCtx.currentTime;
+        if (now - lastSoundTime < 0.065) return;
+        lastSoundTime = now;
+
+        const src = audioCtx.createBufferSource();
+        src.buffer = noiseBuffer;
+        src.loop = true;
+
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.setValueAtTime(900 + speedRatio * 900, now);
+        filter.Q.value = 1.8;
+
+        const gain = audioCtx.createGain();
+        const peak = 0.022 + Math.min(0.025, speedRatio * 0.025);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(peak, now + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        const offset = Math.random() * 1.0;
+        src.start(now, offset, 0.1);
+      }
+
+      function playStoneSettle() {
+        if (!soundEnabled) return;
+        initAudio();
+        if (!audioCtx) return;
+
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(165 + Math.random() * 45, now);
+        osc.frequency.exponentialRampToValueAtTime(95, now + 0.14);
+
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.07, now + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.2);
+      }
+
+      function triggerHaptic(ms = 9) {
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate(ms);
+          } catch (_) {}
+        }
+      }
+
+      // --- Sand Surface & Stones ---
+      function fillSandSurface() {
+        const theme = SAND_THEMES[sandThemeIdx];
+        sandCtx.save();
+        sandCtx.setTransform(1, 0, 0, 1, 0, 0);
+
+        const grad = sandCtx.createLinearGradient(0, 0, 0, sandLayer.height);
+        grad.addColorStop(0, theme.baseTop);
+        grad.addColorStop(0.55, theme.baseMid);
+        grad.addColorStop(1, theme.baseBottom);
+        sandCtx.fillStyle = grad;
+        sandCtx.fillRect(0, 0, sandLayer.width, sandLayer.height);
+
+        // Subtle fine grain texture
+        sandCtx.fillStyle = theme.speck;
+        const grainCount = Math.min(2800, Math.floor((sandLayer.width * sandLayer.height) / 500));
+        for (let i = 0; i < grainCount; i++) {
+          const gx = Math.random() * sandLayer.width;
+          const gy = Math.random() * sandLayer.height;
+          sandCtx.fillRect(gx, gy, 1.5, 1.5);
+        }
+
+        sandCtx.restore();
+      }
+
+      function rakeSegment(p1, p2) {
+        const theme = SAND_THEMES[sandThemeIdx];
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 0.5) return;
+
+        // Perpendicular unit vector so multi-tine rake stays aligned with stroke direction
+        const nx = -dy / dist;
+        const ny = dx / dist;
+        const offsets = wideRake ? [-13, 0, 13] : [0];
+
+        sandCtx.save();
+        sandCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        sandCtx.lineCap = 'round';
+        sandCtx.lineJoin = 'round';
+
+        for (const off of offsets) {
+          const sx1 = p1.x + nx * off;
+          const sy1 = p1.y + ny * off;
+          const sx2 = p2.x + nx * off;
+          const sy2 = p2.y + ny * off;
+
+          // Sunlit raised ridge along one edge
+          sandCtx.strokeStyle = theme.grooveHighlight;
+          sandCtx.lineWidth = wideRake ? 9 : 13;
+          sandCtx.beginPath();
+          sandCtx.moveTo(sx1 - nx * 2.2, sy1 - ny * 2.2);
+          sandCtx.lineTo(sx2 - nx * 2.2, sy2 - ny * 2.2);
+          sandCtx.stroke();
+
+          // Shaded trough in the centre
+          sandCtx.strokeStyle = theme.grooveDark;
+          sandCtx.lineWidth = wideRake ? 7 : 10;
+          sandCtx.beginPath();
+          sandCtx.moveTo(sx1, sy1);
+          sandCtx.lineTo(sx2, sy2);
+          sandCtx.stroke();
+        }
+
+        sandCtx.restore();
+        playSandBrush(Math.min(1, dist / 24));
+      }
+
+      function createStones() {
+        stones.length = 0;
+        const count = width < 600 ? 4 : 5;
+        const margin = 85;
+
+        for (let i = 0; i < count; i++) {
+          let attempts = 0;
+          while (attempts < 40) {
+            attempts++;
+            const radius = 24 + Math.random() * 18;
+            const x = margin + Math.random() * (width - margin * 2);
+            const y = margin + 45 + Math.random() * (height - margin * 2 - 45);
+            const overlaps = stones.some(
+              (s) => Math.hypot(s.x - x, s.y - y) < s.radius + radius + 55
+            );
+            if (!overlaps) {
+              const pts = [];
+              const segs = 14;
+              for (let j = 0; j < segs; j++) {
+                const ang = (j / segs) * Math.PI * 2;
+                const wobble = 0.88 + Math.sin(j * 2.1 + i) * 0.07 + Math.random() * 0.05;
+                pts.push({
+                  x: Math.cos(ang) * radius * wobble,
+                  y: Math.sin(ang) * radius * wobble * 0.86
+                });
+              }
+              stones.push({
+                x,
+                y,
+                radius,
+                pts,
+                tone: 46 + i * 7,
+                lift: 0
+              });
+              break;
+            }
+          }
+        }
+      }
+
+      function resize() {
+        width = window.innerWidth;
+        height = window.innerHeight;
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        sandLayer.width = Math.floor(width * dpr);
+        sandLayer.height = Math.floor(height * dpr);
+
+        fillSandSurface();
+        if (stones.length === 0) {
+          createStones();
+        }
+      }
+
+      // --- Pointer Controls ---
+      canvas.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        if (!hasInteracted) {
+          hasInteracted = true;
+          hintEl.classList.add('hidden');
+        }
+        initAudio();
+
+        const px = e.clientX;
+        const py = e.clientY;
+        lastPointer = { x: px, y: py };
+
+        // Check topmost stone first so user can reposition stones
+        for (let i = stones.length - 1; i >= 0; i--) {
+          const s = stones[i];
+          if (Math.hypot(px - s.x, py - s.y) <= s.radius + 6) {
+            draggedStone = s;
+            dragOffsetX = s.x - px;
+            dragOffsetY = s.y - py;
+            s.lift = 1;
+            // Bring stone to front
+            stones.splice(i, 1);
+            stones.push(s);
+            triggerHaptic(10);
+            return;
+          }
+        }
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (!lastPointer) return;
+        const curr = { x: e.clientX, y: e.clientY };
+
+        if (draggedStone) {
+          draggedStone.x = Math.max(40, Math.min(width - 40, curr.x + dragOffsetX));
+          draggedStone.y = Math.max(70, Math.min(height - 50, curr.y + dragOffsetY));
+          lastPointer = curr;
+          return;
+        }
+
+        rakeSegment(lastPointer, curr);
+        lastPointer = curr;
+      });
+
+      function endPointer() {
+        if (draggedStone) {
+          draggedStone.lift = 0;
+          playStoneSettle();
+          triggerHaptic(8);
+          draggedStone = null;
+        }
+        lastPointer = null;
+      }
+
+      window.addEventListener('pointerup', endPointer);
+      window.addEventListener('pointercancel', endPointer);
+
+      // --- HUD Controls ---
+      rakeToggle.addEventListener('click', () => {
+        wideRake = !wideRake;
+        rakeToggle.textContent = wideRake ? 'Rake: 3-Tine' : 'Rake: Single';
+        rakeToggle.setAttribute('aria-pressed', String(wideRake));
+        triggerHaptic(8);
+      });
+
+      soundToggle.addEventListener('click', () => {
+        soundEnabled = !soundEnabled;
+        soundToggle.textContent = soundEnabled ? 'Sound: On' : 'Sound: Off';
+        soundToggle.classList.toggle('active', soundEnabled);
+        soundToggle.setAttribute('aria-pressed', String(soundEnabled));
+        if (soundEnabled) {
+          initAudio();
+          playStoneSettle();
+        }
+      });
+
+      smoothBtn.addEventListener('click', () => {
+        sandThemeIdx = (sandThemeIdx + 1) % SAND_THEMES.length;
+        fillSandSurface();
+        createStones();
+        playStoneSettle();
+        triggerHaptic(14);
+      });
+
+      // --- Render Loop ---
+      function drawStones() {
+        for (const s of stones) {
+          const offset = s.lift * 6;
+          ctx.save();
+          ctx.translate(s.x + offset * 0.4, s.y + offset);
+
+          // Soft shadow
+          ctx.beginPath();
+          s.pts.forEach((p, idx) => {
+            if (idx === 0) ctx.moveTo(p.x + 3 - offset * 0.3, p.y + 5);
+            else ctx.lineTo(p.x + 3 - offset * 0.3, p.y + 5);
+          });
+          ctx.closePath();
+          ctx.fillStyle = `rgba(28, 22, 16, ${s.lift > 0 ? 0.35 : 0.25})`;
+          ctx.fill();
+
+          // Stone body
+          const grad = ctx.createRadialGradient(
+            -s.radius * 0.3,
+            -s.radius * 0.3,
+            s.radius * 0.1,
+            0,
+            0,
+            s.radius * 1.15
+          );
+          const t = s.tone;
+          grad.addColorStop(0, `rgb(${t + 36}, ${t + 34}, ${t + 30})`);
+          grad.addColorStop(1, `rgb(${t - 10}, ${t - 10}, ${t - 12})`);
+
+          ctx.beginPath();
+          s.pts.forEach((p, idx) => {
+            if (idx === 0) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+          });
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+
+          ctx.strokeStyle = 'rgba(255, 248, 235, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          ctx.restore();
+        }
+      }
+
+      function animate() {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(sandLayer, 0, 0);
+        ctx.restore();
+
+        drawStones();
+        requestAnimationFrame(animate);
+      }
+
+      window.addEventListener('resize', resize);
+      resize();
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>
